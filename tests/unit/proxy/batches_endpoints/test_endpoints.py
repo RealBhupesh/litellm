@@ -3608,6 +3608,94 @@ async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills
     assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
+@pytest.mark.asyncio
+async def test_repeated_unmanaged_batch_retrievals_do_not_log_spend_after_poller_charges(
+    retrieve_harness: RetrieveHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.types.utils import Usage
+
+    batch_id: Final = "8823717160934178816"
+    model: Final = "gemini-3.5-flash-lite"
+    completed: Final = make_batch(
+        id=batch_id,
+        input_file_id=f"gs://bucket/batches/publishers/google/models/{model}/batch.jsonl",
+        output_file_id="gs://bucket/output",
+        status="completed",
+    )
+    usage: Final = Usage(prompt_tokens=12, completion_tokens=8, total_tokens=20)
+    stored: Final = completed.model_copy(update={"usage": usage})
+    prisma_client: Final = proxy_server.prisma_client
+    assert isinstance(prisma_client, MagicMock)
+    prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(
+        return_value=MagicMock(batch_processed=True, status="complete", file_object=stored.model_dump_json())
+    )
+    poller: Final = CheckBatchCost(
+        proxy_logging_obj=retrieve_harness.logging,
+        prisma_client=prisma_client,
+        llm_router=retrieve_harness.router,
+        track_unmanaged_batch_cost=True,
+    )
+    poller.batch_processed_support_confirmed = True
+    monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True)
+    job: Final = MagicMock(func=poller.check_batch_cost)
+    monkeypatch.setattr(proxy_server, "scheduler", MagicMock(get_job=MagicMock(return_value=job)), raising=False)
+
+    events: Final[list[object]] = []  # mutable-ok: records the costs seen by the callback
+
+    class SpendRecorder(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            events.append(kwargs["response_cost"])
+
+    recorder: Final = SpendRecorder()
+
+    async def log_retrieve(result: LiteLLMBatch, litellm_metadata: object) -> None:
+        start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        logging_obj: Final = Logging(
+            model=model,
+            messages=[],
+            stream=False,
+            call_type="aretrieve_batch",
+            start_time=start,
+            litellm_call_id=str(uuid4()),
+            function_id=str(uuid4()),
+            dynamic_async_success_callbacks=[recorder],
+        )
+        logging_obj.update_environment_variables(
+            model=model,
+            user=None,
+            optional_params={},
+            litellm_params={"litellm_metadata": litellm_metadata},
+            custom_llm_provider="vertex_ai",
+        )
+        await logging_obj.async_success_handler(
+            result=result, start_time=start, end_time=start, batch_cost=0.001, batch_usage=usage, batch_models=[model]
+        )
+
+    async def retrieve_and_log(**kwargs: object) -> LiteLLMBatch:  # kwargs-ok: receives the SDK call arguments
+        response: Final = completed.model_copy(deep=True)
+        await log_retrieve(response, kwargs.get("litellm_metadata", {}))
+        return response
+
+    await log_retrieve(completed.model_copy(deep=True), {})
+    assert events == [0.001]
+    retrieve_harness.litellm_aretrieve.side_effect = retrieve_and_log
+
+    for _ in range(10):
+        response = await call_retrieve(retrieve_harness, batch_id, provider="vertex_ai")
+        assert response.id == batch_id
+        assert response.status == "completed"
+
+    assert events == [0.001]
+
+
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="sk-restricted", team_id="team-a", team_models=list(models), models=list(models))
 
